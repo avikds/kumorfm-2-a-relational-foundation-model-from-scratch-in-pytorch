@@ -19,6 +19,7 @@ python scaffold.py
 - [x] **7.** CellEncoder
 - [x] **8.** TableBlock
 - [x] **9.** ForeignKeyAttention
+- [x] **10.** CrossSampleAttention
 
 ---
 

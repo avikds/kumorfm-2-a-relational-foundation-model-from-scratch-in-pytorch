@@ -1396,3 +1396,166 @@ class ForeignKeyAttention(nn.Module):
         # Return the updated user representations.
         return hp
 
+# Step 10 - CrossSampleAttention
+class CrossSampleAttention(nn.Module):
+    """Apply attention across examples using context target information.
+
+    Every example acts as a query and attends to the available context
+    examples. Target-label embeddings are added to context representations
+    before they are used as keys and values.
+
+    Non-context examples are excluded as keys and values through
+    a key-padding mask.
+
+    The block contains two pre-normalized residual sub-layers:
+
+        1. Label-aware cross-sample multi-head attention.
+        2. Position-wise feed-forward network (MLP).
+
+    A learnable bias key/value is included so that attention always
+    has an available key, even when all real context examples are masked.
+
+    Input:
+        h:   Float tensor of shape (B, N, d), containing example vectors.
+        y:   Float tensor of shape (B, N), containing binary labels.
+        ctx: Boolean tensor of shape (B, N), indicating context examples.
+
+    Output:
+        Float tensor of shape (B, N, d).
+    """
+
+    def __init__(self, d, n_heads):
+        """Initialize the label embedding, attention, and MLP layers.
+
+        Args:
+            d (int): Embedding dimension.
+            n_heads (int): Number of attention heads.
+        """
+        super().__init__()
+
+        # Embedding for the two possible target classes (0 and 1).
+        self.label = nn.Embedding(2, d)
+
+        # Layer normalization for query and key/value representations.
+        self.n1 = nn.LayerNorm(d)
+
+        # Layer normalization for the MLP residual sub-layer.
+        self.n2 = nn.LayerNorm(d)
+
+        # Multi-head attention across examples.
+        #
+        # add_bias_kv=True adds a learnable key and value that remain
+        # available even when all actual context examples are masked.
+        self.attn = nn.MultiheadAttention(
+            d,
+            n_heads,
+            batch_first=True,
+            add_bias_kv=True
+        )
+
+        # Position-wise feed-forward network.
+        self.mlp = nn.Sequential(
+            nn.Linear(d, 2 * d),
+            nn.GELU(),
+            nn.Linear(2 * d, d)
+        )
+
+    def forward(self, h, y, ctx):
+        """Apply label-aware cross-sample attention.
+
+        Args:
+            h (torch.Tensor):
+                Float tensor of shape (B, N, d), containing one
+                representation per example.
+
+            y (torch.Tensor):
+                Float tensor of shape (B, N), containing binary labels.
+
+            ctx (torch.Tensor):
+                Boolean tensor of shape (B, N).
+                True identifies historical context examples whose
+                labels are available to the model.
+
+        Returns:
+            torch.Tensor:
+                Updated example representations of shape (B, N, d).
+        """
+
+        # -----------------------------------------------------
+        # 1. Generate normalized queries.
+        # -----------------------------------------------------
+
+        # Every example acts as a query.
+        # Shape: (B, N, d)
+        q = self.n1(h)
+
+        # -----------------------------------------------------
+        # 2. Inject context labels into keys and values.
+        # -----------------------------------------------------
+
+        # Convert binary labels into integer indices for the embedding.
+        # Shape: (B, N)
+        y = y.long()
+
+        # Generate the target-label embeddings.
+        # Shape: (B, N, d)
+        label_embeddings = self.label(y)
+
+        # Convert the context mask into a floating-point tensor.
+        # Shape: (B, N, 1)
+        ctx_mask = ctx.unsqueeze(-1).to(dtype=h.dtype)
+
+        # Add target-label embeddings to context examples only.
+        # Non-context examples receive no label information.
+        #
+        # Shape: (B, N, d)
+        label_injected = h + label_embeddings * ctx_mask
+
+        # Normalize the label-aware representations.
+        # These representations serve as both keys and values.
+        # Shape: (B, N, d)
+        kv = self.n1(label_injected)
+
+        # -----------------------------------------------------
+        # 3. Cross-sample multi-head attention.
+        # -----------------------------------------------------
+
+        # Construct the key-padding mask.
+        #
+        # True  = ignore this example as a key/value.
+        # False = allow this example to participate in attention.
+        #
+        # Context examples remain visible, while prediction examples
+        # are excluded from the attention keys and values.
+        #
+        # Shape: (B, N)
+        key_padding_mask = ~ctx
+
+        # Every example attends to the available context examples.
+        #
+        # Queries:  q
+        # Keys:     kv
+        # Values:   kv
+        attn_out, _ = self.attn(
+            q,
+            kv,
+            kv,
+            key_padding_mask=key_padding_mask,
+            need_weights=False
+        )
+
+        # Apply the attention residual connection.
+        # Shape: (B, N, d)
+        h = h + attn_out
+
+        # -----------------------------------------------------
+        # 4. Position-wise feed-forward network.
+        # -----------------------------------------------------
+
+        # Normalize the representations, apply the MLP,
+        # and add the result through a residual connection.
+        h = h + self.mlp(self.n2(h))
+
+        # Return updated example representations.
+        return h
+
