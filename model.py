@@ -2377,3 +2377,235 @@ def pretrain(
 
     return losses
 
+# Step 14 - ensemble_predict
+def ensemble_predict(
+    model,
+    episode,
+    n_estimators=4,
+    generator=None,
+    hops=1
+):
+    """Predict unseen examples using column-order and class-order ensembling.
+
+    The frozen model is evaluated multiple times on the same episode.
+
+    Estimator 0:
+        Uses the original parent columns, event columns, and labels.
+
+    Subsequent estimators:
+        1. Randomly permute the parent feature columns.
+        2. Randomly permute the event feature columns, keeping the
+           final event-age column fixed.
+        3. Randomly swap the binary class ordering with probability 0.5.
+        4. Run the model and obtain prediction probabilities.
+        5. Reverse the predicted probabilities if the class ordering
+           was swapped.
+
+    The final prediction is the average of all estimator probabilities.
+
+    Args:
+        model (nn.Module):
+            Pretrained TinyRFM model. It is evaluated without
+            gradient computation.
+
+        episode (tuple):
+            Tuple containing:
+                - parent: Float tensor of shape (N, P).
+                - child: Float tensor of shape (N, K, C).
+                - mask: Boolean tensor of shape (N, K).
+                - y: Float tensor of shape (N,).
+                - ctx: Boolean tensor of shape (N,).
+
+        n_estimators (int, optional):
+            Number of forward passes used for ensembling.
+            Defaults to 4.
+
+        generator (torch.Generator, optional):
+            Random number generator used for feature permutations
+            and class-order shuffling.
+
+        hops (int, optional):
+            Number of graph hops used by TinyRFM.
+            Defaults to 1.
+
+    Returns:
+        torch.Tensor:
+            Float tensor of shape (n_pred,) containing the averaged
+            prediction probabilities.
+
+    Notes:
+        The model is placed in evaluation mode and all forward passes
+        run under torch.no_grad().
+    """
+
+    # Validate the number of estimators.
+    if n_estimators <= 0:
+        raise ValueError("n_estimators must be positive.")
+
+    # ---------------------------------------------------------
+    # 1. Unpack the episode.
+    # ---------------------------------------------------------
+
+    parent, child, mask, y, ctx = episode
+
+    # Number of parent and child feature columns.
+    n_parent_cols = parent.shape[-1]
+    n_child_cols = child.shape[-1]
+
+    # Check that the child table contains its final event-age column.
+    if n_child_cols < 1:
+        raise ValueError("The child table must contain an event-age column.")
+
+    # Identify prediction examples.
+    # Context examples have ctx=True; prediction examples have ctx=False.
+    pred_mask = ~ctx
+
+    # Store predictions from every estimator.
+    estimator_probs = []
+
+    # ---------------------------------------------------------
+    # 2. Set the model to evaluation mode.
+    # ---------------------------------------------------------
+
+    model.eval()
+
+    # Disable gradient computation throughout inference.
+    with torch.no_grad():
+
+        # -----------------------------------------------------
+        # 3. Generate predictions using multiple estimators.
+        # -----------------------------------------------------
+
+        for e in range(n_estimators):
+
+            # Begin with the original episode.
+            parent_view = parent
+            child_view = child
+            y_view = y
+
+            flip = False
+
+            # -------------------------------------------------
+            # Estimator 0: original feature and class ordering.
+            # -------------------------------------------------
+
+            # Estimators after the first one use shuffled
+            # feature columns and potentially reversed classes.
+            if e >= 1:
+
+                # -------------------------------------------------
+                # 3a. Randomly permute parent feature columns.
+                # -------------------------------------------------
+
+                # Generate a random permutation of all parent columns.
+                parent_perm = torch.randperm(
+                    n_parent_cols,
+                    generator=generator
+                )
+
+                # Apply the permutation to the final feature dimension.
+                parent_view = parent.index_select(
+                    -1,
+                    parent_perm
+                )
+
+                # -------------------------------------------------
+                # 3b. Randomly permute event feature columns.
+                # -------------------------------------------------
+
+                # The last child column stores event age.
+                # Only the first C - 1 columns are shuffled.
+                event_perm = torch.randperm(
+                    n_child_cols - 1,
+                    generator=generator
+                )
+
+                # Append the original final column index.
+                # This guarantees that event age always stays last.
+                child_perm = torch.cat(
+                    [
+                        event_perm,
+                        event_perm.new_tensor([n_child_cols - 1])
+                    ]
+                )
+
+                # Apply the event-column permutation.
+                child_view = child.index_select(
+                    -1,
+                    child_perm
+                )
+
+                # -------------------------------------------------
+                # 3c. Randomly reverse the binary class ordering.
+                # -------------------------------------------------
+
+                # Draw one random value for the current estimator.
+                flip = bool(
+                    torch.rand(
+                        1,
+                        generator=generator
+                    ).item() < 0.5
+                )
+
+                # Reverse all labels if the class order is swapped.
+                #
+                # Original:
+                #   0 -> 1
+                #   1 -> 0
+                #
+                # Context labels will be used in the forward pass,
+                # while prediction labels remain hidden by ctx.
+                if flip:
+                    y_view = 1.0 - y
+
+            # -----------------------------------------------------
+            # 4. Add a batch dimension and run TinyRFM.
+            # -----------------------------------------------------
+
+            # Convert the individual episode into a batch of size 1.
+            logits = model(
+                parent_view.unsqueeze(0),
+                child_view.unsqueeze(0),
+                mask.unsqueeze(0),
+                y_view.unsqueeze(0),
+                ctx.unsqueeze(0),
+                hops=hops
+            )
+
+            # -----------------------------------------------------
+            # 5. Convert prediction logits into probabilities.
+            # -----------------------------------------------------
+
+            # Remove the batch dimension and retain prediction examples.
+            #
+            # Shape: (n_pred,)
+            probs = torch.sigmoid(
+                logits.squeeze(0)[pred_mask]
+            )
+
+            # -----------------------------------------------------
+            # 6. Restore the original class ordering.
+            # -----------------------------------------------------
+
+            # If labels were inverted before inference, the resulting
+            # probabilities must also be inverted.
+            if flip:
+                probs = 1.0 - probs
+
+            # Save this estimator's probability vector.
+            estimator_probs.append(probs)
+
+    # ---------------------------------------------------------
+    # 7. Average predictions across all estimators.
+    # ---------------------------------------------------------
+
+    # Shape before averaging:
+    # (n_estimators, n_pred)
+    #
+    # Final shape:
+    # (n_pred,)
+    return torch.stack(
+        estimator_probs,
+        dim=0
+    ).mean(dim=0)
+
