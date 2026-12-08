@@ -202,3 +202,171 @@ def count_query(db, users, anchors, start, end, op="=", value=0):
     # Convert Boolean labels to floating-point values (1.0 or 0.0).
     return labels.to(dtype=torch.float32)
 
+# Step 3 - select_context
+def select_context(
+    pred_users,
+    now,
+    horizon,
+    lag_steps,
+    n_global,
+    n_users,
+    n_snapshots=2,
+    generator=None
+):
+    """Select local and global historical context examples.
+
+    Local context:
+        For each prediction user, select `lag_steps` historical examples
+        of the same user at:
+            now - horizon,
+            now - 2 * horizon,
+            ...,
+            now - lag_steps * horizon.
+
+    Global context:
+        Randomly sample `n_global` users from the database.
+        Their anchor times cycle through the most recent historical
+        snapshots:
+            now - horizon * (1 + j % n_snapshots).
+
+    All context examples are ordered with local examples first,
+    followed by global examples.
+
+    Args:
+        pred_users (torch.Tensor):
+            Long tensor containing the users for which predictions
+            are being made.
+
+        now (int):
+            Current prediction time.
+
+        horizon (int):
+            Number of days in the label prediction window.
+
+        lag_steps (int):
+            Number of historical examples to select per prediction user.
+
+        n_global (int):
+            Number of randomly sampled global context examples.
+
+        n_users (int):
+            Total number of users in the database.
+
+        n_snapshots (int, optional):
+            Number of recent historical snapshots used for global
+            context selection. Defaults to 2.
+
+        generator (torch.Generator, optional):
+            Random number generator for reproducible global user
+            sampling.
+
+    Returns:
+        tuple:
+            users (torch.Tensor):
+                Long tensor containing the selected context user IDs.
+
+            anchors (torch.Tensor):
+                Long tensor containing the corresponding historical
+                anchor times.
+
+        Both tensors have shape (B * lag_steps + n_global,).
+        Local context examples appear before global context examples.
+    """
+
+    # Validate the number of historical and global context examples.
+    if lag_steps < 0:
+        raise ValueError("lag_steps must be non-negative")
+
+    if n_global < 0:
+        raise ValueError("n_global must be non-negative")
+
+    if n_global > 0 and n_snapshots <= 0:
+        raise ValueError("n_snapshots must be positive when n_global > 0")
+
+    if n_global > 0 and n_users <= 0:
+        raise ValueError("n_users must be positive when n_global > 0")
+
+    # ---------------------------------------------------------
+    # 1. Local context: historical examples of prediction users
+    # ---------------------------------------------------------
+
+    # Repeat each prediction user `lag_steps` times.
+    #
+    # Example:
+    # pred_users = [7, 3]
+    # lag_steps = 2
+    # local_users = [7, 7, 3, 3]
+
+    local_users = pred_users.repeat_interleave(lag_steps)
+
+    # Generate historical lag indices:
+    #
+    # lag_steps = 2
+    # lags = [1, 2]
+    #
+    # Repeat these indices for every prediction user.
+    lags = torch.arange(
+        1,
+        lag_steps + 1,
+        dtype=torch.long,
+        device=pred_users.device
+    ).repeat(pred_users.numel())
+
+    # Calculate the corresponding historical anchor times.
+    #
+    # Example:
+    # now = 100
+    # horizon = 14
+    # lags = [1, 2, 1, 2]
+    # local_anchors = [86, 72, 86, 72]
+
+    local_anchors = now - horizon * lags
+
+    # ---------------------------------------------------------
+    # 2. Global context: randomly sampled historical examples
+    # ---------------------------------------------------------
+
+    # Randomly sample global context users.
+    # The supplied generator ensures reproducible sampling.
+    global_users = torch.randint(
+        0,
+        n_users,
+        (n_global,),
+        generator=generator,
+        device=pred_users.device
+    )
+
+    # Generate snapshot indices for global context.
+    #
+    # For n_global = 3 and n_snapshots = 2:
+    # snapshot_indices = [1, 2, 1]
+    #
+    # This cycles through the most recent historical snapshots.
+    snapshot_indices = (
+        1 + torch.arange(
+            n_global,
+            dtype=torch.long,
+            device=pred_users.device
+        ) % n_snapshots
+    )
+
+    # Calculate the anchor times for global context examples.
+    global_anchors = now - horizon * snapshot_indices
+
+    # ---------------------------------------------------------
+    # 3. Combine local and global context
+    # ---------------------------------------------------------
+
+    # Local examples must appear before global examples.
+    users = torch.cat(
+        [local_users, global_users],
+        dim=0
+    )
+
+    anchors = torch.cat(
+        [local_anchors, global_anchors],
+        dim=0
+    )
+
+    return users, anchors
+
