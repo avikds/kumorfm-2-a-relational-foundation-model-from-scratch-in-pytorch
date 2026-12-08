@@ -2167,3 +2167,213 @@ def make_episode(
 
     return parent, child, mask, y, ctx
 
+# Step 13 - pretrain
+import torch.nn.functional as F
+
+
+FAMILIES = ("churn", "cooc")
+
+
+def pretrain(
+    model,
+    n_steps,
+    batch_size=8,
+    lr=2e-3,
+    n_ctx=64,
+    n_pred=16,
+    generator=None
+):
+    """Pretrain TinyRFM on freshly generated relational learning episodes.
+
+    Each training batch contains independently generated episodes from
+    alternating task families: churn and co-occurrence.
+
+    For each episode, the binary class ordering is randomly reversed
+    with probability 0.5. This encourages the model to learn the
+    relationship between context labels and prediction examples.
+
+    The model is optimized using AdamW and binary cross-entropy with
+    logits, calculated exclusively over prediction examples.
+
+    Args:
+        model (nn.Module):
+            TinyRFM model to pretrain.
+
+        n_steps (int):
+            Number of optimization steps.
+
+        batch_size (int, optional):
+            Number of independently generated episodes per batch.
+            Defaults to 8.
+
+        lr (float, optional):
+            AdamW learning rate. Defaults to 2e-3.
+
+        n_ctx (int, optional):
+            Number of context examples per episode. Defaults to 64.
+
+        n_pred (int, optional):
+            Number of prediction examples per episode. Defaults to 16.
+
+        generator (torch.Generator, optional):
+            Random number generator used for reproducible episode
+            generation and class-order shuffling.
+
+    Returns:
+        list:
+            Python list containing one floating-point training loss
+            for every optimization step.
+    """
+
+    # Validate the training configuration.
+    if n_steps < 0:
+        raise ValueError("n_steps must be non-negative.")
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    if n_ctx < 0 or n_pred <= 0:
+        raise ValueError(
+            "n_ctx must be non-negative and n_pred must be positive."
+        )
+
+    # ---------------------------------------------------------
+    # 1. Configure the model and optimizer.
+    # ---------------------------------------------------------
+
+    # Enable training mode.
+    model.train()
+
+    # Initialize AdamW with the requested learning rate.
+    # All other optimizer settings use their default values.
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=lr
+    )
+
+    # Store one Python float loss per training step.
+    losses = []
+
+    # ---------------------------------------------------------
+    # 2. Perform the pretraining optimization steps.
+    # ---------------------------------------------------------
+
+    for _ in range(n_steps):
+
+        episodes = []
+
+        # -----------------------------------------------------
+        # 3. Generate a batch of independent training episodes.
+        # -----------------------------------------------------
+
+        for i in range(batch_size):
+
+            # Alternate between the two task families.
+            family = FAMILIES[i % 2]
+
+            # Generate a fresh episode using the supplied generator.
+            episode = make_episode(
+                family,
+                n_ctx,
+                n_pred,
+                generator=generator
+            )
+
+            # Unpack the episode.
+            parent, child, mask, y, ctx = episode
+
+            # -------------------------------------------------
+            # 4. Randomly shuffle the episode's binary class order.
+            # -------------------------------------------------
+
+            # Draw one random number for this episode.
+            swap = torch.rand(
+                1,
+                generator=generator
+            ).item()
+
+            # Reverse the binary class ordering with probability 0.5.
+            #
+            # Original labels: [0, 1, 0, 1]
+            # Swapped labels:  [1, 0, 1, 0]
+            #
+            # Only the labels are transformed; the database features
+            # and context/prediction masks remain unchanged.
+            if swap < 0.5:
+                y = 1.0 - y
+
+            # Store the possibly transformed episode.
+            episodes.append(
+                (parent, child, mask, y, ctx)
+            )
+
+        # -----------------------------------------------------
+        # 5. Stack the individual episodes into one batch.
+        # -----------------------------------------------------
+
+        # stack_episodes is provided by the project scaffold.
+        #
+        # Expected batched shapes:
+        # parent: (batch_size, N, n_parent)
+        # child:  (batch_size, N, K, n_child)
+        # mask:   (batch_size, N, K)
+        # y:      (batch_size, N)
+        # ctx:    (batch_size, N)
+        parent, child, mask, y, ctx = stack_episodes(episodes)
+
+        # -----------------------------------------------------
+        # 6. Generate model predictions.
+        # -----------------------------------------------------
+
+        # TinyRFM returns raw logits rather than probabilities.
+        logits = model(
+            parent,
+            child,
+            mask,
+            y,
+            ctx
+        )
+
+        # -----------------------------------------------------
+        # 7. Calculate loss on prediction examples only.
+        # -----------------------------------------------------
+
+        # Context examples have ctx=True.
+        # Prediction examples have ctx=False.
+        #
+        # Boolean indexing selects prediction examples across
+        # every episode in the batch.
+        pred_mask = ~ctx
+
+        pred_logits = logits[pred_mask]
+        pred_targets = y[pred_mask]
+
+        # Binary cross-entropy directly from logits.
+        # Default reduction='mean' averages over prediction examples.
+        loss = F.binary_cross_entropy_with_logits(
+            pred_logits,
+            pred_targets
+        )
+
+        # Store the detached loss as a Python float.
+        losses.append(float(loss.detach().item()))
+
+        # -----------------------------------------------------
+        # 8. Backpropagation and optimizer update.
+        # -----------------------------------------------------
+
+        # Clear gradients from the previous optimization step.
+        optimizer.zero_grad()
+
+        # Compute gradients.
+        loss.backward()
+
+        # Update model parameters.
+        optimizer.step()
+
+    # ---------------------------------------------------------
+    # 9. Return training history.
+    # ---------------------------------------------------------
+
+    return losses
+

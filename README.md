@@ -22,6 +22,7 @@ python scaffold.py
 - [x] **10.** CrossSampleAttention
 - [x] **11.** TinyRFM
 - [x] **12.** make_episode
+- [x] **13.** pretrain
 
 ---
 
