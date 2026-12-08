@@ -11,6 +11,7 @@ python scaffold.py
 ## Steps
 
 - [x] **1.** sample_subgraphs
+- [x] **2.** count_query
 
 ---
 

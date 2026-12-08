@@ -114,3 +114,91 @@ def sample_subgraphs(db, users, anchors, budget):
 
     return parent, child, mask
 
+# Step 2 - count_query
+def count_query(db, users, anchors, start, end, op="=", value=0):
+    """Evaluate a time-windowed event-count query for each user and anchor.
+
+    Counts the events belonging to each user within the time window:
+
+        anchor + start < event_day <= anchor + end
+
+    The resulting count is compared against `value` using the specified
+    comparison operator.
+
+    Args:
+        db (dict): Database containing:
+            - ev_user: Long tensor of shape (n_events,), containing the
+              user index associated with each event.
+            - ev_time: Long tensor of shape (n_events,), containing
+              the day of each event.
+        users (torch.Tensor): Long tensor of shape (B,) containing
+            user indices.
+        anchors (torch.Tensor): Long tensor of shape (B,) containing
+            the corresponding anchor days.
+        start (int): Exclusive lower offset of the time window.
+        end (int): Inclusive upper offset of the time window.
+        op (str): Comparison operator. Supported operators are
+            "=", ">", "<", ">=", and "<=".
+        value (int or float): Value against which event counts are compared.
+
+    Returns:
+        torch.Tensor: Float tensor of shape (B,), containing 1.0 where
+            the comparison is true and 0.0 otherwise.
+
+    Raises:
+        ValueError: If an unsupported comparison operator is provided.
+    """
+
+    # Map supported comparison operators to PyTorch functions.
+    comparisons = {
+        "=": torch.eq,
+        ">": torch.gt,
+        "<": torch.lt,
+        ">=": torch.ge,
+        "<=": torch.le
+    }
+
+    # Validate the comparison operator.
+    if op not in comparisons:
+        raise ValueError(
+            f"Unsupported operator: {op}. "
+            f"Expected one of {list(comparisons.keys())}."
+        )
+
+    # Retrieve event ownership and event timestamps.
+    ev_user = db["ev_user"]
+    ev_time = db["ev_time"]
+
+    # Expand dimensions to enable broadcasting across the batch
+    # and all events.
+    #
+    # users:    (B, 1)
+    # anchors:  (B, 1)
+    # ev_user:  (1, n_events)
+    # ev_time:  (1, n_events)
+
+    user_matches = (
+        users.unsqueeze(1) == ev_user.unsqueeze(0)
+    )
+
+    # Apply the time-window conditions:
+    # event_day > anchor + start
+    # event_day <= anchor + end
+    time_matches = (
+        (ev_time.unsqueeze(0) > anchors.unsqueeze(1) + start) &
+        (ev_time.unsqueeze(0) <= anchors.unsqueeze(1) + end)
+    )
+
+    # An event is counted only when both conditions are satisfied:
+    # it belongs to the corresponding user and falls inside the window.
+    valid_events = user_matches & time_matches
+
+    # Count matching events for each user-anchor example.
+    counts = valid_events.sum(dim=1)
+
+    # Compare the event counts against the requested value.
+    labels = comparisons[op](counts, value)
+
+    # Convert Boolean labels to floating-point values (1.0 or 0.0).
+    return labels.to(dtype=torch.float32)
+
