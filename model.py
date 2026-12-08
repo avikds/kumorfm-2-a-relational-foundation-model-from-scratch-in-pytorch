@@ -2273,6 +2273,33 @@ import torch.nn.functional as F
 FAMILIES = ("churn", "cooc")
 
 
+def stack_episodes(episodes):
+    """Stack individual episodes into a batched collection of tensors.
+
+    Args:
+        episodes (list):
+            List of episodes, each containing:
+            parent, child, mask, y, and ctx tensors.
+
+    Returns:
+        tuple:
+            Batched parent, child, mask, y, and ctx tensors.
+    """
+
+    if not episodes:
+        raise ValueError("episodes must contain at least one episode.")
+
+    parent, child, mask, y, ctx = zip(*episodes)
+
+    return (
+        torch.stack(parent, dim=0),
+        torch.stack(child, dim=0),
+        torch.stack(mask, dim=0),
+        torch.stack(y, dim=0),
+        torch.stack(ctx, dim=0)
+    )
+
+
 def pretrain(
     model,
     n_steps,
@@ -2410,7 +2437,7 @@ def pretrain(
         # 5. Stack the individual episodes into one batch.
         # -----------------------------------------------------
 
-        # stack_episodes is provided by the project scaffold.
+        # stack_episodes combines the individual episode tensors.
         #
         # Expected batched shapes:
         # parent: (batch_size, N, n_parent)
