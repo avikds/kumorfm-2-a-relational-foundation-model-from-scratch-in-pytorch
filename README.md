@@ -15,6 +15,7 @@ python scaffold.py
 - [x] **3.** select_context
 - [x] **4.** dfs_features
 - [x] **5.** flat_baseline
+- [x] **6.** cooccurrence_database
 
 ---
 

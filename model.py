@@ -593,3 +593,315 @@ def flat_baseline(X_ctx, y_ctx, X_pred, steps=300, lr=0.5, l2=1e-3):
     # Return sigmoid(B @ w + b), with shape (m,).
     return torch.sigmoid(B @ w + b)
 
+# Step 6 - cooccurrence_database
+def cooccurrence_database(n_pairs, max_rows=6, n_days=120, generator=None):
+    """Generate an adversarial relational database based on row-level co-occurrence.
+
+    Users are generated in pairs (2*i, 2*i + 1). Each pair consists of:
+        - One positive user with at least one event where A = 1 and B = 1.
+        - One negative user with no event where A = 1 and B = 1.
+
+    Both users share identical user features, event counts, marginal
+    distributions of A and B, noise features, and event timestamps.
+
+    The event columns are globally shuffled, and the resulting positions
+    of features A and B are stored in the database.
+
+    Args:
+        n_pairs (int):
+            Number of positive-negative user pairs.
+
+        max_rows (int, optional):
+            Maximum number of events per user. Defaults to 6.
+            Each user receives at least 2 events.
+
+        n_days (int, optional):
+            Number of possible event days. Defaults to 120.
+
+        generator (torch.Generator, optional):
+            Random number generator for reproducible database generation.
+
+    Returns:
+        tuple:
+            db (dict):
+                Database containing:
+                    - user_x: Float tensor of shape (2*n_pairs, 4).
+                    - ev_user: Long tensor containing event ownership.
+                    - ev_time: Long tensor containing event timestamps.
+                    - ev_x: Float tensor of shape (n_events, 4).
+                    - n_days: Number of possible event days.
+                    - a_col: Integer position of feature A.
+                    - b_col: Integer position of feature B.
+
+            y (torch.Tensor):
+                Float tensor of shape (2*n_pairs,), containing binary
+                labels for each user.
+    """
+
+    # Validate database generation parameters.
+    if n_pairs < 0:
+        raise ValueError("n_pairs must be non-negative")
+
+    if max_rows < 2:
+        raise ValueError("max_rows must be at least 2")
+
+    if n_days <= 0:
+        raise ValueError("n_days must be positive")
+
+    # Store generated user features, event information, and labels.
+    user_features = []
+    event_users = []
+    event_times = []
+    event_features = []
+    labels = []
+
+    # Generate each positive-negative user pair.
+    for i in range(n_pairs):
+
+        # ---------------------------------------------------------
+        # 1. Generate the number of event rows and binary features.
+        # ---------------------------------------------------------
+
+        # Number of events: uniformly sampled from [2, max_rows].
+        k = torch.randint(
+            2,
+            max_rows + 1,
+            (1,),
+            generator=generator
+        ).item()
+
+        # Number of events with feature A equal to 1.
+        n_a = torch.randint(
+            1,
+            k,
+            (1,),
+            generator=generator
+        ).item()
+
+        # Number of events with feature B equal to 1.
+        # Ensures the negative twin has no A-B co-occurrence.
+        n_b = torch.randint(
+            1,
+            k - n_a + 1,
+            (1,),
+            generator=generator
+        ).item()
+
+        # Feature A is active in the first n_a rows.
+        A = torch.zeros(k, dtype=torch.float32)
+        A[:n_a] = 1.0
+
+        # Construct B for the negative twin.
+        # Its active rows do not overlap with A.
+        B_negative = torch.zeros(k, dtype=torch.float32)
+        B_negative[n_a:n_a + n_b] = 1.0
+
+        # ---------------------------------------------------------
+        # 2. Construct the positive twin by swapping two B values.
+        # ---------------------------------------------------------
+
+        B_positive = B_negative.clone()
+
+        # Select one row where A = 1.
+        r_a = torch.randint(
+            0,
+            n_a,
+            (1,),
+            generator=generator
+        ).item()
+
+        # Select one row where A = 0 and B = 1.
+        r_b = torch.randint(
+            n_a,
+            n_a + n_b,
+            (1,),
+            generator=generator
+        ).item()
+
+        # Move one B=1 value into an A=1 row.
+        # This creates exactly one row with A=1 and B=1.
+        B_positive[r_a] = 1.0
+        B_positive[r_b] = 0.0
+
+        # ---------------------------------------------------------
+        # 3. Shuffle rows and generate shared noise and timestamps.
+        # ---------------------------------------------------------
+
+        # Generate one permutation shared by both twins.
+        permutation = torch.randperm(
+            k,
+            generator=generator
+        )
+
+        A = A[permutation]
+        B_negative = B_negative[permutation]
+        B_positive = B_positive[permutation]
+
+        # Generate two shared noise features.
+        noise = torch.randn(
+            k,
+            2,
+            generator=generator
+        )
+
+        # Generate event days and sort them in ascending order.
+        days = torch.randint(
+            0,
+            n_days,
+            (k,),
+            generator=generator
+        ).sort().values
+
+        # ---------------------------------------------------------
+        # 4. Randomly assign the positive and negative twins.
+        # ---------------------------------------------------------
+
+        positive_twin = torch.randint(
+            0,
+            2,
+            (1,),
+            generator=generator
+        ).item()
+
+        # Random assignment of positive and negative labels.
+        pair_labels = [
+            float(twin == positive_twin)
+            for twin in range(2)
+        ]
+
+        # Store labels in the same order as user IDs.
+        labels.extend(pair_labels)
+
+        # Generate one shared user feature vector for both twins.
+        shared_user_x = torch.randn(
+            4,
+            generator=generator
+        )
+
+        user_features.append(shared_user_x)
+        user_features.append(shared_user_x.clone())
+
+        # ---------------------------------------------------------
+        # 5. Construct the event tables for both users.
+        # ---------------------------------------------------------
+
+        for twin in range(2):
+
+            user_id = 2 * i + twin
+
+            # Select the appropriate B values for this user.
+            B = (
+                B_positive
+                if twin == positive_twin
+                else B_negative
+            )
+
+            # Stack the four original event columns:
+            # [A, B, noise_1, noise_2].
+            events = torch.cat(
+                [
+                    A.unsqueeze(1),
+                    B.unsqueeze(1),
+                    noise
+                ],
+                dim=1
+            )
+
+            # Store event ownership.
+            event_users.append(
+                torch.full(
+                    (k,),
+                    user_id,
+                    dtype=torch.long
+                )
+            )
+
+            # Both twins share the same event timestamps.
+            event_times.append(days.clone())
+
+            # Store event feature rows.
+            event_features.append(events)
+
+    # ---------------------------------------------------------
+    # 6. Combine all generated users and events.
+    # ---------------------------------------------------------
+
+    if n_pairs > 0:
+
+        user_x = torch.stack(
+            user_features,
+            dim=0
+        )
+
+        ev_user = torch.cat(
+            event_users,
+            dim=0
+        )
+
+        ev_time = torch.cat(
+            event_times,
+            dim=0
+        )
+
+        ev_x = torch.cat(
+            event_features,
+            dim=0
+        )
+
+    else:
+        # Handle an empty database.
+        user_x = torch.empty((0, 4), dtype=torch.float32)
+        ev_user = torch.empty((0,), dtype=torch.long)
+        ev_time = torch.empty((0,), dtype=torch.long)
+        ev_x = torch.empty((0, 4), dtype=torch.float32)
+
+    # ---------------------------------------------------------
+    # 7. Globally shuffle the four event columns.
+    # ---------------------------------------------------------
+
+    # Generate one random permutation for the entire database.
+    column_permutation = torch.randperm(
+        4,
+        generator=generator
+    )
+
+    # Apply the same column ordering to every event.
+    ev_x = ev_x[:, column_permutation]
+
+    # Recover the positions of the original A and B columns.
+    a_col = int(
+        torch.nonzero(
+            column_permutation == 0,
+            as_tuple=True
+        )[0].item()
+    )
+
+    b_col = int(
+        torch.nonzero(
+            column_permutation == 1,
+            as_tuple=True
+        )[0].item()
+    )
+
+    # ---------------------------------------------------------
+    # 8. Assemble the final relational database.
+    # ---------------------------------------------------------
+
+    db = {
+        "user_x": user_x,
+        "ev_user": ev_user,
+        "ev_time": ev_time,
+        "ev_x": ev_x,
+        "n_days": n_days,
+        "a_col": a_col,
+        "b_col": b_col
+    }
+
+    # Convert labels into a floating-point tensor.
+    y = torch.tensor(
+        labels,
+        dtype=torch.float32
+    )
+
+    return db, y
+
