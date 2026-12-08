@@ -370,3 +370,107 @@ def select_context(
 
     return users, anchors
 
+# Step 4 - dfs_features
+def dfs_features(parent, child, mask):
+    """Generate column-wise aggregate features for relational subgraphs.
+
+    Each subgraph is flattened into a single feature vector containing:
+
+        [parent, count, sum, mean, max, min]
+
+    All child aggregates are calculated independently for each feature
+    column, using only event slots where mask is True.
+
+    Args:
+        parent (torch.Tensor):
+            Float tensor of shape (..., P), containing parent features.
+
+        child (torch.Tensor):
+            Float tensor of shape (..., K, C), containing child event
+            features, where K is the maximum number of event slots and
+            C is the number of child feature columns.
+
+        mask (torch.Tensor):
+            Boolean tensor of shape (..., K), indicating valid event slots.
+
+    Returns:
+        torch.Tensor:
+            Float tensor of shape (..., P + 1 + 4*C), containing
+            the parent features followed by the event count, sums,
+            means, maximums, and minimums.
+
+            If an example has no valid events, its count and all
+            aggregate features are zero.
+    """
+
+    # Expand the mask to broadcast across all child feature columns.
+    valid_mask = mask.unsqueeze(-1)
+
+    # Count the number of valid events for each example.
+    # Shape: (..., 1)
+    count = mask.sum(dim=-1, keepdim=True).to(dtype=child.dtype)
+
+    # Replace invalid child slots with zeros before summation.
+    # Shape: (..., K, C)
+    masked_child = torch.where(
+        valid_mask,
+        child,
+        torch.zeros_like(child)
+    )
+
+    # Calculate column-wise sums over valid events.
+    # Shape: (..., C)
+    sums = masked_child.sum(dim=-2)
+
+    # Calculate column-wise means.
+    # Clamping the count prevents division by zero for empty examples.
+    # Shape: (..., C)
+    means = sums / count.clamp_min(1)
+
+    # Identify examples containing at least one valid event.
+    # Shape: (..., 1)
+    has_events = count > 0
+
+    if child.shape[-2] == 0:
+        # Handle the special case where there are no event slots.
+        maxima = torch.zeros_like(sums)
+        minima = torch.zeros_like(sums)
+
+    else:
+        # Calculate column-wise maximums.
+        # Invalid slots receive -inf so they cannot affect the maximum.
+        maxima = child.masked_fill(
+            ~valid_mask,
+            float("-inf")
+        ).amax(dim=-2)
+
+        # Calculate column-wise minimums.
+        # Invalid slots receive +inf so they cannot affect the minimum.
+        minima = child.masked_fill(
+            ~valid_mask,
+            float("inf")
+        ).amin(dim=-2)
+
+        # Replace maximums and minimums with zeros for examples
+        # that contain no valid events.
+        maxima = torch.where(
+            has_events,
+            maxima,
+            torch.zeros_like(maxima)
+        )
+
+        minima = torch.where(
+            has_events,
+            minima,
+            torch.zeros_like(minima)
+        )
+
+    # Concatenate all features along the final dimension:
+    # [parent, count, sums, means, maxima, minima]
+    features = torch.cat(
+        [parent, count, sums, means, maxima, minima],
+        dim=-1
+    )
+
+    return features
+

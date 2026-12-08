@@ -13,6 +13,7 @@ python scaffold.py
 - [x] **1.** sample_subgraphs
 - [x] **2.** count_query
 - [x] **3.** select_context
+- [x] **4.** dfs_features
 
 ---
 
