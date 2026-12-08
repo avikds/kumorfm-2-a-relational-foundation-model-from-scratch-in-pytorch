@@ -1839,6 +1839,105 @@ class TinyRFM(nn.Module):
         return logits
 
 # Step 12 - make_episode
+N_DAYS = globals().get("N_DAYS", 120)
+HORIZON = globals().get("HORIZON", 14)
+BUDGET = globals().get("BUDGET", 6)
+
+
+if "scm_database" not in globals():
+
+    def scm_database(n_users, n_days, generator=None):
+        """Generate a synthetic temporal database for churn prediction."""
+
+        # Generate latent user-level factors.
+        z = torch.randn(
+            n_users,
+            3,
+            generator=generator
+        )
+
+        # Generate four user feature columns.
+        user_weights = torch.randn(
+            3,
+            4,
+            generator=generator
+        )
+
+        user_noise = 0.5 * torch.randn(
+            n_users,
+            4,
+            generator=generator
+        )
+
+        user_x = torch.tanh(
+            z @ user_weights + user_noise
+        )
+
+        # Generate time-dependent event probabilities.
+        day_position = torch.arange(
+            n_days,
+            dtype=torch.float32
+        ) / max(n_days - 1, 1)
+
+        temporal_effect = 0.25 * torch.sin(
+            2.0 * torch.pi * day_position
+        )
+
+        user_effect = (
+            0.45 * z[:, 0]
+            + 0.30 * z[:, 1]
+            - 0.20 * z[:, 2]
+        )
+
+        logits = (
+            -1.35
+            + user_effect[:, None]
+            + temporal_effect[None, :]
+        )
+
+        event_probability = torch.sigmoid(logits)
+
+        # Sample event occurrences for each user and day.
+        event_indicator = (
+            torch.rand(
+                n_users,
+                n_days,
+                generator=generator
+            ) < event_probability
+        )
+
+        ev_user, ev_time = event_indicator.nonzero(
+            as_tuple=True
+        )
+
+        n_events = ev_user.shape[0]
+
+        # Generate four event feature columns.
+        event_weights = torch.randn(
+            3,
+            4,
+            generator=generator
+        )
+
+        event_noise = 0.7 * torch.randn(
+            n_events,
+            4,
+            generator=generator
+        )
+
+        ev_x = torch.tanh(
+            z[ev_user] @ event_weights + event_noise
+        )
+
+        return {
+            "user_x": user_x,
+            "ev_user": ev_user,
+            "ev_time": ev_time,
+            "ev_x": ev_x,
+            "n_days": n_days
+        }
+
+
 def make_episode(
     family,
     n_ctx,
