@@ -474,3 +474,122 @@ def dfs_features(parent, child, mask):
 
     return features
 
+# Step 5 - flat_baseline
+def flat_baseline(X_ctx, y_ctx, X_pred, steps=300, lr=0.5, l2=1e-3):
+    """Train logistic regression on context-standardized features.
+
+    Standardization statistics are calculated exclusively from the
+    context features to avoid using prediction data during training.
+
+    The model is trained using full-batch gradient descent on the
+    objective:
+
+        L(w, b) = mean(BCE(sigmoid(A @ w + b), y)) + l2 * ||w||^2
+
+    The weights and bias are initialized to zero. L2 regularization
+    is applied to the weights but not to the bias.
+
+    Args:
+        X_ctx (torch.Tensor):
+            Float tensor of shape (n, F) containing context features.
+
+        y_ctx (torch.Tensor):
+            Float tensor of shape (n,) containing binary context labels.
+
+        X_pred (torch.Tensor):
+            Float tensor of shape (m, F) containing prediction features.
+
+        steps (int, optional):
+            Number of full-batch gradient descent steps. Defaults to 300.
+
+        lr (float, optional):
+            Gradient descent learning rate. Defaults to 0.5.
+
+        l2 (float, optional):
+            L2 regularization coefficient. Defaults to 1e-3.
+
+    Returns:
+        torch.Tensor:
+            Float tensor of shape (m,) containing predicted probabilities.
+    """
+
+    # Validate input dimensions.
+    if X_ctx.ndim != 2 or X_pred.ndim != 2:
+        raise ValueError("X_ctx and X_pred must be 2D tensors.")
+
+    if y_ctx.ndim != 1 or y_ctx.shape[0] != X_ctx.shape[0]:
+        raise ValueError("y_ctx must have shape (n,) matching X_ctx.")
+
+    if X_ctx.shape[0] == 0:
+        raise ValueError("X_ctx must contain at least one context example.")
+
+    if X_pred.shape[1] != X_ctx.shape[1]:
+        raise ValueError("X_pred and X_ctx must have the same feature dimension.")
+
+    if steps < 0:
+        raise ValueError("steps must be non-negative.")
+
+    # ---------------------------------------------------------
+    # 1. Standardize features using context statistics only.
+    # ---------------------------------------------------------
+
+    # Calculate the context feature means.
+    mu = X_ctx.mean(dim=0)
+
+    # Calculate population standard deviations.
+    # unbiased=False uses the population standard deviation.
+    # A small epsilon prevents division by zero.
+    std = X_ctx.std(dim=0, unbiased=False) + 1e-6
+
+    # Standardize context and prediction features using
+    # exactly the same context-derived statistics.
+    A = (X_ctx - mu) / std
+    B = (X_pred - mu) / std
+
+    # Ensure labels have the same dtype and device as the features.
+    y = y_ctx.to(dtype=X_ctx.dtype, device=X_ctx.device)
+
+    # Number of context examples and feature columns.
+    n, n_features = A.shape
+
+    # ---------------------------------------------------------
+    # 2. Initialize logistic regression parameters.
+    # ---------------------------------------------------------
+
+    # Initialize weights and bias to zero.
+    w = X_ctx.new_zeros(n_features)
+    b = X_ctx.new_zeros(())
+
+    # ---------------------------------------------------------
+    # 3. Full-batch gradient descent.
+    # ---------------------------------------------------------
+
+    for _ in range(steps):
+
+        # Calculate predicted probabilities for context examples.
+        p = torch.sigmoid(A @ w + b)
+
+        # Calculate the prediction error.
+        error = p - y
+
+        # Gradient of the regularized loss with respect to weights:
+        #
+        # grad_w = (1/n) * A.T @ (p - y) + 2 * l2 * w
+        grad_w = (A.T @ error) / n + 2.0 * l2 * w
+
+        # Gradient of the loss with respect to the bias:
+        #
+        # grad_b = (1/n) * sum(p - y)
+        grad_b = error.mean()
+
+        # Update weights and bias simultaneously.
+        w = w - lr * grad_w
+        b = b - lr * grad_b
+
+    # ---------------------------------------------------------
+    # 4. Predict probabilities for unseen examples.
+    # ---------------------------------------------------------
+
+    # Return sigmoid(B @ w + b), with shape (m,).
+    return torch.sigmoid(B @ w + b)
+
