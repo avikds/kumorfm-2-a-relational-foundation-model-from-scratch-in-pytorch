@@ -16,6 +16,7 @@ python scaffold.py
 - [x] **4.** dfs_features
 - [x] **5.** flat_baseline
 - [x] **6.** cooccurrence_database
+- [x] **7.** CellEncoder
 
 ---
 

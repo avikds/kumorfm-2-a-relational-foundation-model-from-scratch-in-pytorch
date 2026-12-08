@@ -905,3 +905,170 @@ def cooccurrence_database(n_pairs, max_rows=6, n_days=120, generator=None):
 
     return db, y
 
+# Step 7 - CellEncoder
+import torch.nn as nn
+
+
+class CellEncoder(nn.Module):
+    """Encode table values and inject context targets as an additional column.
+
+    Each numerical table cell is transformed into a d-dimensional
+    embedding using a shared value projection and a learnable column
+    embedding.
+
+    An additional target cell is appended to every row:
+        - Context rows receive their corresponding target embedding.
+        - Non-context rows receive a learnable mask embedding.
+
+    Numerical columns are standardized independently using statistics
+    calculated exclusively from context rows.
+
+    Input:
+        x:   (..., R, n_cols)  Table values.
+        y:   (..., R)          Binary targets.
+        ctx: (..., R)          Boolean mask indicating context rows.
+
+    Output:
+        (..., R, n_cols + 1, d)  Encoded cell representations.
+    """
+
+    def __init__(self, n_cols, d):
+        """Initialize the learnable cell encoder parameters.
+
+        Args:
+            n_cols (int): Number of numerical input columns.
+            d (int): Embedding dimension.
+        """
+        super().__init__()
+
+        # Project each standardized numerical value into d dimensions.
+        self.value = nn.Linear(1, d)
+
+        # Learnable embedding representing each column's position.
+        self.col = nn.Parameter(
+            0.1 * torch.randn(n_cols, d)
+        )
+
+        # Learnable embeddings for the two possible binary targets.
+        self.label = nn.Embedding(2, d)
+
+        # Learnable embedding used to mask targets of non-context rows.
+        self.mask = nn.Parameter(
+            0.1 * torch.randn(d)
+        )
+
+    def forward(self, x, y, ctx):
+        """Encode numerical cells and append their target representations.
+
+        Standardization is performed separately for every column and
+        every leading batch index, using only rows marked by ctx.
+
+        Args:
+            x (torch.Tensor):
+                Float tensor of shape (..., R, n_cols).
+
+            y (torch.Tensor):
+                Float tensor of shape (..., R), containing binary targets.
+
+            ctx (torch.Tensor):
+                Boolean tensor of shape (..., R), indicating which
+                rows are allowed to expose their targets.
+
+        Returns:
+            torch.Tensor:
+                Encoded tensor of shape (..., R, n_cols + 1, d).
+        """
+
+        # -----------------------------------------------------
+        # 1. Calculate context-only normalization statistics.
+        # -----------------------------------------------------
+
+        # Expand the context mask to broadcast across feature columns.
+        # Shape: (..., R, 1)
+        ctx_mask = ctx.unsqueeze(-1).to(dtype=x.dtype)
+
+        # Number of context rows for each leading batch index.
+        # Clamp to 1 to prevent division by zero.
+        # Shape: (..., 1, 1)
+        n = ctx_mask.sum(
+            dim=-2,
+            keepdim=True
+        ).clamp_min(1.0)
+
+        # Context-only mean for each numerical column.
+        # Shape: (..., 1, n_cols)
+        mu = (
+            (x * ctx_mask).sum(dim=-2, keepdim=True) / n
+        )
+
+        # Context-only population variance for each numerical column.
+        # Shape: (..., 1, n_cols)
+        var = (
+            ((x - mu) ** 2 * ctx_mask).sum(
+                dim=-2,
+                keepdim=True
+            ) / n
+        )
+
+        # Standardize all rows using context-derived statistics.
+        # The epsilon ensures numerical stability.
+        # Shape: (..., R, n_cols)
+        z = (x - mu) / torch.sqrt(var + 1e-5)
+
+        # -----------------------------------------------------
+        # 2. Encode numerical table cells.
+        # -----------------------------------------------------
+
+        # Treat every standardized cell value as a one-dimensional input.
+        # Shape: (..., R, n_cols, 1)
+        z = z.unsqueeze(-1)
+
+        # Apply the shared value projection.
+        # Shape: (..., R, n_cols, d)
+        cell_embeddings = self.value(z)
+
+        # Add the learnable embedding corresponding to each column.
+        # self.col has shape (n_cols, d) and broadcasts automatically.
+        cell_embeddings = cell_embeddings + self.col
+
+        # -----------------------------------------------------
+        # 3. Encode target cells.
+        # -----------------------------------------------------
+
+        # Replace targets of non-context rows with zero before embedding.
+        # This ensures that hidden target values cannot affect the output.
+        safe_y = torch.where(
+            ctx,
+            y,
+            torch.zeros_like(y)
+        ).long()
+
+        # Generate target embeddings for the rows.
+        # Shape: (..., R, d)
+        target_embeddings = self.label(safe_y)
+
+        # Context rows receive their target embeddings.
+        # All other rows receive the learnable mask embedding.
+        # Shape: (..., R, d)
+        target_cells = torch.where(
+            ctx.unsqueeze(-1),
+            target_embeddings,
+            self.mask
+        )
+
+        # Add the target embedding as the final column.
+        # Shape: (..., R, 1, d)
+        target_cells = target_cells.unsqueeze(-2)
+
+        # -----------------------------------------------------
+        # 4. Combine numerical cells and target cells.
+        # -----------------------------------------------------
+
+        # Final shape: (..., R, n_cols + 1, d)
+        out = torch.cat(
+            [cell_embeddings, target_cells],
+            dim=-2
+        )
+
+        return out
+
