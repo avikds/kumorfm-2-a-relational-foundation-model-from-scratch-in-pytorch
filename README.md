@@ -17,6 +17,7 @@ python scaffold.py
 - [x] **5.** flat_baseline
 - [x] **6.** cooccurrence_database
 - [x] **7.** CellEncoder
+- [x] **8.** TableBlock
 
 ---
 

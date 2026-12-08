@@ -1072,3 +1072,177 @@ class CellEncoder(nn.Module):
 
         return out
 
+# Step 8 - TableBlock
+class TableBlock(nn.Module):
+    """Apply alternating column-wise and row-wise attention within tables.
+
+    The block contains three pre-normalized residual sub-layers:
+
+        1. Column attention:
+           Cells within each row attend to one another.
+
+        2. Row attention:
+           Cells attend to the corresponding column in context rows only.
+
+        3. Feed-forward network:
+           An MLP transforms each cell independently.
+
+    Row attention uses a key-padding mask to prevent non-context rows
+    from contributing as keys or values.
+
+    Input:
+        h:   Float tensor of shape (B, R, C, d).
+        ctx: Boolean tensor of shape (B, R).
+
+    Output:
+        Float tensor of shape (B, R, C, d).
+    """
+
+    def __init__(self, d, n_heads):
+        """Initialize the attention layers and feed-forward network.
+
+        Args:
+            d (int): Embedding dimension.
+            n_heads (int): Number of attention heads.
+        """
+        super().__init__()
+
+        # Layer normalization for the three residual sub-layers.
+        self.n1 = nn.LayerNorm(d)
+        self.n2 = nn.LayerNorm(d)
+        self.n3 = nn.LayerNorm(d)
+
+        # Multi-head attention across columns within each row.
+        self.col_attn = nn.MultiheadAttention(
+            d,
+            n_heads,
+            batch_first=True
+        )
+
+        # Multi-head attention across rows within each column.
+        # add_bias_kv=True adds a learnable key/value pair, ensuring
+        # that attention always has at least one available key.
+        self.row_attn = nn.MultiheadAttention(
+            d,
+            n_heads,
+            batch_first=True,
+            add_bias_kv=True
+        )
+
+        # Position-wise feed-forward network.
+        self.mlp = nn.Sequential(
+            nn.Linear(d, 2 * d),
+            nn.GELU(),
+            nn.Linear(2 * d, d)
+        )
+
+    def forward(self, h, ctx):
+        """Apply column attention, row attention, and the MLP.
+
+        Args:
+            h (torch.Tensor):
+                Float tensor of shape (B, R, C, d), containing
+                cell embeddings for B tables, R rows, and C cells.
+
+            ctx (torch.Tensor):
+                Boolean tensor of shape (B, R).
+                True identifies context rows whose representations
+                are allowed to serve as keys and values in row attention.
+
+        Returns:
+            torch.Tensor:
+                Updated cell representations of shape (B, R, C, d).
+        """
+
+        # Extract the input dimensions.
+        B, R, C, d = h.shape
+
+        # -----------------------------------------------------
+        # 1. Column attention: attention across cells in each row.
+        # -----------------------------------------------------
+
+        # Apply pre-layer normalization.
+        # Original shape: (B, R, C, d)
+        a = self.n1(h)
+
+        # Treat each table row as an independent attention sequence.
+        # Shape: (B * R, C, d)
+        a = a.reshape(B * R, C, d)
+
+        # Every cell attends to all cells in the same row.
+        col_out, _ = self.col_attn(
+            a,
+            a,
+            a,
+            need_weights=False
+        )
+
+        # Restore the original table dimensions and apply
+        # the residual connection.
+        # Shape: (B, R, C, d)
+        h = h + col_out.reshape(B, R, C, d)
+
+        # -----------------------------------------------------
+        # 2. Row attention: attention across context rows.
+        # -----------------------------------------------------
+
+        # Apply pre-layer normalization.
+        # Shape: (B, R, C, d)
+        a = self.n2(h)
+
+        # Rearrange the tensor so that every table-column pair
+        # becomes an independent sequence of rows.
+        #
+        # (B, R, C, d)
+        #      -> (B, C, R, d)
+        #      -> (B * C, R, d)
+        a = a.permute(0, 2, 1, 3).reshape(B * C, R, d)
+
+        # Construct the key-padding mask.
+        #
+        # ctx:                 (B, R)
+        # Expanded mask:       (B, C, R)
+        # Final mask:          (B * C, R)
+        #
+        # True in key_padding_mask means that the corresponding
+        # row must be ignored as a key/value.
+        key_padding_mask = (
+            ~ctx.unsqueeze(1)
+        ).expand(B, C, R).reshape(B * C, R)
+
+        # Each cell attends to the same column in the context rows.
+        #
+        # Non-context rows are excluded as keys and values.
+        # add_bias_kv=True supplies an additional learnable
+        # key/value pair, even when every real row is masked.
+        row_out, _ = self.row_attn(
+            a,
+            a,
+            a,
+            key_padding_mask=key_padding_mask,
+            need_weights=False
+        )
+
+        # Restore the original table dimensions.
+        #
+        # (B * C, R, d)
+        #      -> (B, C, R, d)
+        #      -> (B, R, C, d)
+        row_out = row_out.reshape(
+            B, C, R, d
+        ).permute(0, 2, 1, 3)
+
+        # Apply the residual connection.
+        h = h + row_out
+
+        # -----------------------------------------------------
+        # 3. Position-wise feed-forward network.
+        # -----------------------------------------------------
+
+        # Apply pre-layer normalization, followed by the MLP.
+        # Every cell is processed independently.
+        h = h + self.mlp(self.n3(h))
+
+        # Return updated cell embeddings.
+        return h
+
