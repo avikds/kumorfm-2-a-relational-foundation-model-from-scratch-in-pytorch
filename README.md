@@ -21,6 +21,7 @@ python scaffold.py
 - [x] **9.** ForeignKeyAttention
 - [x] **10.** CrossSampleAttention
 - [x] **11.** TinyRFM
+- [x] **12.** make_episode
 
 ---
 

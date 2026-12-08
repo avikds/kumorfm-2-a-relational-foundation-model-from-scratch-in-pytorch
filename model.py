@@ -1838,3 +1838,332 @@ class TinyRFM(nn.Module):
 
         return logits
 
+# Step 12 - make_episode
+def make_episode(
+    family,
+    n_ctx,
+    n_pred,
+    generator=None,
+    drop_links=0.0,
+    lag_steps=2,
+    n_users=160
+):
+    """Generate one in-context learning episode on a fresh database.
+
+    Supports two task families:
+
+    1. churn:
+       A temporal prediction task using historical context examples
+       and time-windowed event-count labels.
+
+    2. cooc:
+       An adversarial row-level co-occurrence task using positive-negative
+       user pairs.
+
+    Each episode contains n_ctx historical context examples followed
+    by n_pred prediction examples.
+
+    All random operations use the supplied torch.Generator.
+
+    Args:
+        family (str):
+            Task family. Supported values are "churn" and "cooc".
+
+        n_ctx (int):
+            Number of historical context examples.
+
+        n_pred (int):
+            Number of prediction examples.
+
+        generator (torch.Generator, optional):
+            Random number generator used for reproducible database
+            generation, sampling, and link removal.
+
+        drop_links (float, optional):
+            Probability of independently removing each event row
+            from the model's database view. Defaults to 0.0.
+
+        lag_steps (int, optional):
+            Number of local historical snapshots selected per
+            prediction user for churn tasks. Defaults to 2.
+
+        n_users (int, optional):
+            Number of users in a freshly generated churn database.
+            Defaults to 160.
+
+    Returns:
+        tuple:
+            parent (torch.Tensor):
+                Parent features of shape (n_ctx + n_pred, P).
+
+            child (torch.Tensor):
+                Child features of shape (n_ctx + n_pred, BUDGET, C).
+
+            mask (torch.Tensor):
+                Boolean event-validity mask of shape
+                (n_ctx + n_pred, BUDGET).
+
+            y (torch.Tensor):
+                Float tensor of shape (n_ctx + n_pred,) containing
+                binary labels for all examples.
+
+            ctx (torch.Tensor):
+                Boolean tensor of shape (n_ctx + n_pred,).
+                The first n_ctx examples are True and the remaining
+                n_pred examples are False.
+
+    Raises:
+        ValueError:
+            If an unsupported family or invalid configuration is supplied.
+
+    Notes:
+        The following project-level dependencies must already be defined:
+            - scm_database
+            - N_DAYS
+            - HORIZON
+            - BUDGET
+
+        Previously implemented functions are reused:
+            - select_context
+            - count_query
+            - sample_subgraphs
+            - cooccurrence_database
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate episode configuration.
+    # ---------------------------------------------------------
+
+    if family not in ("churn", "cooc"):
+        raise ValueError(
+            f"Unknown task family: {family!r}. "
+            "Supported families are 'churn' and 'cooc'."
+        )
+
+    if n_ctx < 0 or n_pred < 0:
+        raise ValueError("n_ctx and n_pred must be non-negative.")
+
+    if not 0.0 <= drop_links <= 1.0:
+        raise ValueError("drop_links must be between 0.0 and 1.0.")
+
+    if lag_steps < 0:
+        raise ValueError("lag_steps must be non-negative.")
+
+    if family == "churn":
+        if n_pred > n_users:
+            raise ValueError(
+                "n_pred cannot exceed n_users because prediction "
+                "users are sampled without replacement."
+            )
+
+        if n_users <= 0:
+            raise ValueError("n_users must be positive for churn tasks.")
+
+        if n_ctx < lag_steps * n_pred:
+            raise ValueError(
+                "n_ctx must be at least lag_steps * n_pred "
+                "to accommodate all local historical examples."
+            )
+
+    if family == "cooc":
+        if n_ctx % 2 != 0 or n_pred % 2 != 0:
+            raise ValueError(
+                "For cooc tasks, n_ctx and n_pred must both be even "
+                "so that positive-negative user twins remain together."
+            )
+
+    total_examples = n_ctx + n_pred
+
+    # ---------------------------------------------------------
+    # 2. Generate the requested task family.
+    # ---------------------------------------------------------
+
+    if family == "churn":
+
+        # -----------------------------------------------------
+        # Churn task: generate a fresh temporal database.
+        # -----------------------------------------------------
+
+        # Step 1: Generate a new structural causal model database.
+        db = scm_database(
+            n_users,
+            N_DAYS,
+            generator=generator
+        )
+
+        # The prediction horizon must be entirely in the future
+        # relative to the prediction anchor.
+        now = N_DAYS - HORIZON
+
+        # Step 2: Randomly select prediction users without replacement.
+        #
+        # Using randperm ensures that a user cannot appear more than
+        # once in the prediction examples.
+        pred_users = torch.randperm(
+            n_users,
+            generator=generator
+        )[:n_pred]
+
+        # Step 3: Select historical context examples.
+        #
+        # Local context:
+        #   lag_steps historical snapshots for each prediction user.
+        #
+        # Global context:
+        #   Remaining context examples sampled from recent snapshots.
+        #
+        # The local examples appear first.
+        n_global = n_ctx - lag_steps * n_pred
+
+        ctx_users, ctx_anchors = select_context(
+            pred_users,
+            now,
+            HORIZON,
+            lag_steps,
+            n_global,
+            n_users,
+            generator=generator
+        )
+
+        # Append prediction users after all context users.
+        users = torch.cat(
+            [ctx_users, pred_users],
+            dim=0
+        )
+
+        # Historical examples use their selected anchor days.
+        # Prediction examples all use the current prediction time.
+        pred_anchors = torch.full(
+            (n_pred,),
+            now,
+            dtype=torch.long
+        )
+
+        anchors = torch.cat(
+            [ctx_anchors, pred_anchors],
+            dim=0
+        )
+
+        # Step 4: Compute labels using the original, complete database.
+        #
+        # This must happen before link removal.
+        #
+        # A positive churn label here means that the user has no
+        # events during the prediction horizon.
+        y = count_query(
+            db,
+            users,
+            anchors,
+            start=0,
+            end=HORIZON,
+            op="=",
+            value=0
+        )
+
+    else:
+
+        # -----------------------------------------------------
+        # Co-occurrence task: generate adversarial user pairs.
+        # -----------------------------------------------------
+
+        # Generate one positive-negative twin pair for every
+        # two examples in the complete episode.
+        #
+        # Users are created in the order:
+        #   0, 1, 2, 3, ...
+        #
+        # Since n_ctx and n_pred are both even, context and
+        # prediction boundaries never separate a twin pair.
+        db, y = cooccurrence_database(
+            total_examples // 2,
+            BUDGET,
+            N_DAYS,
+            generator=generator
+        )
+
+        # Use all generated users in their original order.
+        users = torch.arange(
+            total_examples,
+            dtype=torch.long
+        )
+
+        # All co-occurrence examples use the same anchor day.
+        anchors = torch.full(
+            (total_examples,),
+            N_DAYS,
+            dtype=torch.long
+        )
+
+    # ---------------------------------------------------------
+    # 3. Optionally remove event rows from the model's view.
+    # ---------------------------------------------------------
+
+    if drop_links > 0.0:
+
+        # Independently sample one random value per event row.
+        #
+        # Rows are retained when the random value is greater than
+        # or equal to drop_links.
+        #
+        # All randomness comes from the supplied generator.
+        n_events = db["ev_user"].shape[0]
+
+        keep = (
+            torch.rand(
+                n_events,
+                generator=generator
+            ) >= drop_links
+        )
+
+        # Create a shallow database copy before modifying its
+        # event-table tensors.
+        db = db.copy()
+
+        # Remove the same event rows from all event-table columns.
+        # This preserves the alignment of event features,
+        # foreign keys, and timestamps.
+        db["ev_user"] = db["ev_user"][keep]
+        db["ev_time"] = db["ev_time"][keep]
+        db["ev_x"] = db["ev_x"][keep]
+
+        # IMPORTANT:
+        # The previously computed labels are deliberately NOT
+        # recomputed after event removal.
+        #
+        # The model loses access to some links, but the target
+        # labels continue to represent the original database.
+
+    # ---------------------------------------------------------
+    # 4. Extract the temporal one-hop subgraphs.
+    # ---------------------------------------------------------
+
+    # Build the user-level relational subgraphs using the
+    # time-consistent sampler implemented in Part 1.
+    #
+    # Each example receives:
+    #   - Its own parent feature row.
+    #   - Up to BUDGET eligible child event rows.
+    #   - A mask indicating which event slots are valid.
+    parent, child, mask = sample_subgraphs(
+        db,
+        users,
+        anchors,
+        BUDGET
+    )
+
+    # ---------------------------------------------------------
+    # 5. Construct the context/prediction indicator.
+    # ---------------------------------------------------------
+
+    # The first n_ctx examples have available historical labels.
+    # The remaining n_pred examples are prediction examples.
+    ctx = (
+        torch.arange(total_examples) < n_ctx
+    )
+
+    # ---------------------------------------------------------
+    # 6. Return the complete episode.
+    # ---------------------------------------------------------
+
+    return parent, child, mask, y, ctx
+
