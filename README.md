@@ -18,6 +18,7 @@ python scaffold.py
 - [x] **6.** cooccurrence_database
 - [x] **7.** CellEncoder
 - [x] **8.** TableBlock
+- [x] **9.** ForeignKeyAttention
 
 ---
 

@@ -1246,3 +1246,153 @@ class TableBlock(nn.Module):
         # Return updated cell embeddings.
         return h
 
+# Step 9 - ForeignKeyAttention
+class ForeignKeyAttention(nn.Module):
+    """Apply foreign-key attention from user representations to event representations.
+
+    Each user's vector attends exclusively to its own event vectors.
+    Empty event slots are excluded using a key-padding mask.
+
+    The block contains two pre-normalized residual sub-layers:
+
+        1. Foreign-key multi-head attention.
+        2. Position-wise feed-forward network (MLP).
+
+    A learnable bias key/value is included in the attention layer
+    so that every user has something to attend to, even when all
+    its event slots are empty.
+
+    Input:
+        hp:    Float tensor of shape (B, N, d), containing user vectors.
+        hc:    Float tensor of shape (B, N, K, d), containing event vectors.
+        cmask: Boolean tensor of shape (B, N, K), indicating valid events.
+
+    Output:
+        Float tensor of shape (B, N, d), containing updated user vectors.
+    """
+
+    def __init__(self, d, n_heads):
+        """Initialize the attention and feed-forward layers.
+
+        Args:
+            d (int): Embedding dimension.
+            n_heads (int): Number of attention heads.
+        """
+        super().__init__()
+
+        # Layer normalization for user queries.
+        self.nq = nn.LayerNorm(d)
+
+        # Layer normalization for event keys and values.
+        self.nk = nn.LayerNorm(d)
+
+        # Layer normalization for the MLP residual sub-layer.
+        self.n2 = nn.LayerNorm(d)
+
+        # Multi-head attention connecting each user to its own events.
+        #
+        # batch_first=True:
+        #   Input shape: (batch, sequence_length, d)
+        #
+        # add_bias_kv=True:
+        #   Adds a learnable key and value that remain available even
+        #   when all actual event slots are masked.
+        self.attn = nn.MultiheadAttention(
+            d,
+            n_heads,
+            batch_first=True,
+            add_bias_kv=True
+        )
+
+        # Position-wise feed-forward network.
+        self.mlp = nn.Sequential(
+            nn.Linear(d, 2 * d),
+            nn.GELU(),
+            nn.Linear(2 * d, d)
+        )
+
+    def forward(self, hp, hc, cmask):
+        """Update user vectors using their associated event representations.
+
+        Args:
+            hp (torch.Tensor):
+                Float tensor of shape (B, N, d), containing one user
+                representation for each example.
+
+            hc (torch.Tensor):
+                Float tensor of shape (B, N, K, d), containing K
+                event representations for each user.
+
+            cmask (torch.Tensor):
+                Boolean tensor of shape (B, N, K).
+                True indicates that an event slot contains a valid event.
+
+        Returns:
+            torch.Tensor:
+                Updated user representations of shape (B, N, d).
+        """
+
+        # Extract the input dimensions.
+        B, N, d = hp.shape
+        K = hc.shape[2]
+
+        # -----------------------------------------------------
+        # 1. Foreign-key attention.
+        # -----------------------------------------------------
+
+        # Normalize user vectors and reshape each user into
+        # a sequence containing one query.
+        #
+        # Original shape: (B, N, d)
+        # Reshaped shape: (B * N, 1, d)
+        q = self.nq(hp).reshape(B * N, 1, d)
+
+        # Normalize event vectors.
+        #
+        # Original shape: (B, N, K, d)
+        # Reshaped shape: (B * N, K, d)
+        #
+        # Each user-example pair becomes an independent attention
+        # batch, preventing attention across different users.
+        kv = self.nk(hc).reshape(B * N, K, d)
+
+        # Construct the key-padding mask.
+        #
+        # cmask == True  : valid event, available for attention.
+        # cmask == False : empty event slot, excluded from attention.
+        #
+        # key_padding_mask == True means ignore this key/value.
+        #
+        # Shape: (B * N, K)
+        key_padding_mask = ~cmask.reshape(B * N, K)
+
+        # Each user query attends only to its own event keys and values.
+        #
+        # need_weights=False avoids computing unnecessary attention
+        # weight matrices.
+        attn_out, _ = self.attn(
+            q,
+            kv,
+            kv,
+            key_padding_mask=key_padding_mask,
+            need_weights=False
+        )
+
+        # Restore the original user dimensions.
+        # Shape: (B, N, d)
+        attn_out = attn_out.reshape(B, N, d)
+
+        # Apply the attention residual connection.
+        hp = hp + attn_out
+
+        # -----------------------------------------------------
+        # 2. Position-wise feed-forward network.
+        # -----------------------------------------------------
+
+        # Apply pre-layer normalization, followed by the MLP.
+        # Add the result through a residual connection.
+        hp = hp + self.mlp(self.n2(hp))
+
+        # Return the updated user representations.
+        return hp
+
