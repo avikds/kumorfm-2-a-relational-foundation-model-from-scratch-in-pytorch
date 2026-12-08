@@ -20,6 +20,7 @@ python scaffold.py
 - [x] **8.** TableBlock
 - [x] **9.** ForeignKeyAttention
 - [x] **10.** CrossSampleAttention
+- [x] **11.** TinyRFM
 
 ---
 

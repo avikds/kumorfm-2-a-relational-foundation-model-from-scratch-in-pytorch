@@ -1559,3 +1559,282 @@ class CrossSampleAttention(nn.Module):
         # Return updated example representations.
         return h
 
+# Step 11 - TinyRFM
+class TinyRFM(nn.Module):
+    """A lightweight relational foundation model.
+
+    TinyRFM combines:
+        1. Table-level encoding and alternating attention.
+        2. Foreign-key attention between users and their events.
+        3. Cross-sample attention over historical context examples.
+        4. A prediction head producing one logit per example.
+
+    The event table is processed only when hops > 0.
+
+    Input:
+        parent: (B, N, n_parent)  Parent/user features.
+        child:  (B, N, K, n_child) Child/event features.
+        mask:   (B, N, K) Boolean event-validity mask.
+        y:      (B, N) Binary target labels.
+        ctx:    (B, N) Boolean context-example mask.
+
+    Output:
+        logits: (B, N) Prediction logits.
+    """
+
+    def __init__(
+        self,
+        n_parent=4,
+        n_child=5,
+        d_table=16,
+        d_model=32,
+        n_heads=2,
+        n_cross=2
+    ):
+        """Initialize all relational model components.
+
+        Args:
+            n_parent (int): Number of parent table features.
+            n_child (int): Number of child table features.
+            d_table (int): Embedding dimension for table processing.
+            d_model (int): Embedding dimension for graph processing.
+            n_heads (int): Number of attention heads.
+            n_cross (int): Number of cross-sample attention blocks.
+        """
+        super().__init__()
+
+        # -----------------------------------------------------
+        # 1. Cell encoders for the two relational tables.
+        # -----------------------------------------------------
+
+        # Encode parent/user table cells and inject context targets.
+        self.enc_p = CellEncoder(n_parent, d_table)
+
+        # Encode child/event table cells and inject context targets.
+        self.enc_c = CellEncoder(n_child, d_table)
+
+        # -----------------------------------------------------
+        # 2. Lightweight table-processing stages.
+        # -----------------------------------------------------
+
+        # Alternating column and row attention for parent tables.
+        self.tab_p = TableBlock(d_table, n_heads)
+
+        # Alternating column and row attention for event tables.
+        self.tab_c = TableBlock(d_table, n_heads)
+
+        # Project parent row representations into the graph dimension.
+        self.row_p = nn.Linear(d_table, d_model)
+
+        # Project child row representations into the graph dimension.
+        self.row_c = nn.Linear(d_table, d_model)
+
+        # -----------------------------------------------------
+        # 3. Foreign-key attention between users and their events.
+        # -----------------------------------------------------
+
+        self.fk = ForeignKeyAttention(d_model, n_heads)
+
+        # -----------------------------------------------------
+        # 4. Cross-sample attention over context examples.
+        # -----------------------------------------------------
+
+        self.cross = nn.ModuleList([
+            CrossSampleAttention(d_model, n_heads)
+            for _ in range(n_cross)
+        ])
+
+        # -----------------------------------------------------
+        # 5. Final prediction head.
+        # -----------------------------------------------------
+
+        self.head = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, 1)
+        )
+
+    def forward(self, parent, child, mask, y, ctx, hops=1):
+        """Process relational episodes and generate prediction logits.
+
+        Args:
+            parent (torch.Tensor):
+                Float tensor of shape (B, N, n_parent), containing
+                parent/user features.
+
+            child (torch.Tensor):
+                Float tensor of shape (B, N, K, n_child), containing
+                child/event features.
+
+            mask (torch.Tensor):
+                Boolean tensor of shape (B, N, K), indicating
+                which event slots contain valid events.
+
+            y (torch.Tensor):
+                Float tensor of shape (B, N), containing binary
+                target labels.
+
+            ctx (torch.Tensor):
+                Boolean tensor of shape (B, N), indicating which
+                examples belong to the historical context.
+
+            hops (int, optional):
+                Number of graph hops to use. When hops is zero,
+                the event table and foreign-key attention are skipped.
+                Defaults to 1.
+
+        Returns:
+            torch.Tensor:
+                Prediction logits of shape (B, N).
+        """
+
+        # Extract the episode dimensions.
+        B, N = parent.shape[:2]
+
+        # -----------------------------------------------------
+        # 1. Encode and process the user table.
+        # -----------------------------------------------------
+
+        # Encode every parent table cell.
+        # Shape: (B, N, n_parent + 1, d_table)
+        hp = self.enc_p(parent, y, ctx)
+
+        # Apply column-wise and row-wise table attention.
+        # Shape remains: (B, N, n_parent + 1, d_table)
+        hp = self.tab_p(hp, ctx)
+
+        # Average the cell embeddings to obtain one vector
+        # per example.
+        # Shape: (B, N, d_table)
+        hp = hp.mean(dim=-2)
+
+        # Project the user representations into the graph dimension.
+        # Shape: (B, N, d_model)
+        hp = self.row_p(hp)
+
+        # -----------------------------------------------------
+        # 2. Encode the event table and apply foreign-key attention.
+        # -----------------------------------------------------
+
+        # Skip the entire event-processing stage when hops == 0.
+        # In this case, child and mask are not accessed.
+        if hops > 0:
+
+            # Extract the number of event slots per example.
+            K = child.shape[2]
+
+            # Flatten the event table so that each episode contains
+            # one table with N * K event rows.
+            #
+            # Original:
+            # (B, N, K, n_child)
+            #
+            # Flattened:
+            # (B, N * K, n_child)
+            child_flat = child.reshape(
+                B,
+                N * K,
+                child.shape[-1]
+            )
+
+            # Repeat each example's target across its K event rows.
+            #
+            # Shape:
+            # (B, N * K)
+            y_child = y.unsqueeze(-1).expand(
+                B, N, K
+            ).reshape(B, N * K)
+
+            # An event row can expose its example's target only when:
+            #   1. The example belongs to the context.
+            #   2. The event slot contains a real event.
+            #
+            # Shape before flattening: (B, N, K)
+            # Shape after flattening:  (B, N * K)
+            ctx_child = (
+                ctx.unsqueeze(-1) & mask
+            ).reshape(B, N * K)
+
+            # Encode event-table cells and inject targets only
+            # into valid context event rows.
+            #
+            # Shape:
+            # (B, N * K, n_child + 1, d_table)
+            hc = self.enc_c(
+                child_flat,
+                y_child,
+                ctx_child
+            )
+
+            # Apply column-wise and row-wise attention
+            # within the flattened event table.
+            #
+            # Shape remains:
+            # (B, N * K, n_child + 1, d_table)
+            hc = self.tab_c(
+                hc,
+                ctx_child
+            )
+
+            # Average event-row cell representations.
+            #
+            # Shape:
+            # (B, N * K, d_table)
+            hc = hc.mean(dim=-2)
+
+            # Project the event representations to d_model.
+            #
+            # Shape:
+            # (B, N * K, d_model)
+            hc = self.row_c(hc)
+
+            # Restore the original user-event structure.
+            #
+            # Shape:
+            # (B, N, K, d_model)
+            hc = hc.reshape(B, N, K, -1)
+
+            # Each user attends only to its own event representations.
+            #
+            # User vectors:
+            # (B, N, d_model)
+            #
+            # Event vectors:
+            # (B, N, K, d_model)
+            #
+            # Output:
+            # (B, N, d_model)
+            hp = self.fk(
+                hp,
+                hc,
+                mask
+            )
+
+        # -----------------------------------------------------
+        # 3. Cross-sample attention.
+        # -----------------------------------------------------
+
+        # Every example attends to the historical context examples.
+        # Context target labels are incorporated by each
+        # CrossSampleAttention block.
+        for block in self.cross:
+            hp = block(
+                hp,
+                y,
+                ctx
+            )
+
+        # -----------------------------------------------------
+        # 4. Final prediction readout.
+        # -----------------------------------------------------
+
+        # Produce one logit per example.
+        #
+        # Before squeeze:
+        # (B, N, 1)
+        #
+        # After squeeze:
+        # (B, N)
+        logits = self.head(hp).squeeze(-1)
+
+        return logits
+
